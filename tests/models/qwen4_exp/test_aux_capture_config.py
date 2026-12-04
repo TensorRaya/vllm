@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 from dataclasses import replace
 
 import pytest
@@ -32,6 +33,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     reserve_aux_intermediate_tensor_slots,
+    set_aux_hidden_state,
 )
 
 
@@ -307,3 +309,166 @@ def test_qwen4_exp_admits_hidden_state_drafters(tmp_path, method, wrapped):
     assert configured.speculative_config is not None
     assert configured.speculative_config.method == method
     assert configured.speculative_config.target_model_config is target.model_config
+
+
+def _write_tiny_dflash_draft(draft_path, **extra) -> None:
+    Qwen3Config(
+        architectures=["DFlash2DraftModel"],
+        vocab_size=64,
+        hidden_size=128,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        dflash_config={"target_layer_ids": [0], "block_size": 2},
+        **extra,
+    ).save_pretrained(draft_path)
+
+
+@pytest.mark.parametrize(
+    ("in_checkpoint", "hf_overrides", "expected"),
+    [
+        (None, None, "hc_mean"),
+        ("block_input", None, "block_input"),
+        (None, {"aux_hidden_state": "block_input"}, "block_input"),
+        ("block_input", {"aux_hidden_state": "hc_mean"}, "hc_mean"),
+    ],
+)
+def test_draft_config_selects_aux_hidden_state(
+    tmp_path, in_checkpoint, hf_overrides, expected
+):
+    """The top-level draft config field, or the draft hf_overrides, choose it."""
+    _write_tiny_qwen4_exp_config(tmp_path)
+    target = _make_vllm_config(str(tmp_path))
+    draft_path = tmp_path / "draft"
+    extra = {} if in_checkpoint is None else {"aux_hidden_state": in_checkpoint}
+    _write_tiny_dflash_draft(draft_path, **extra)
+    speculative = SpeculativeConfig(
+        method="dflash",
+        model=str(draft_path),
+        num_speculative_tokens=2,
+        hf_overrides=hf_overrides,
+        target_model_config=target.model_config,
+        target_parallel_config=target.parallel_config,
+    )
+    assert speculative.aux_hidden_state == expected
+    assert speculative.compile_factors()["aux_hidden_state"] == expected
+    # Picklable for engine-core processes: a partial, not a local closure.
+    assert isinstance(speculative.draft_model_config.hf_overrides, functools.partial)
+
+
+def test_draft_config_rejects_unknown_aux_hidden_state(tmp_path):
+    _write_tiny_qwen4_exp_config(tmp_path)
+    target = _make_vllm_config(str(tmp_path))
+    draft_path = tmp_path / "draft"
+    _write_tiny_dflash_draft(draft_path)
+    with pytest.raises(ValueError, match="Unknown aux_hidden_state 'hc_contracted'"):
+        SpeculativeConfig(
+            method="dflash",
+            model=str(draft_path),
+            num_speculative_tokens=2,
+            hf_overrides={"aux_hidden_state": "hc_contracted"},
+            target_model_config=target.model_config,
+            target_parallel_config=target.parallel_config,
+        )
+
+
+class _StubHyperConnection(torch.nn.Module):
+    """Mixes by scaling stream 0, so the block input differs from the mean."""
+
+    def __init__(self, hc_count: int, hidden_size: int) -> None:
+        super().__init__()
+        self.hc_count = hc_count
+        self.hidden_size = hidden_size
+
+    def mix(self, hidden_states):
+        streams = hidden_states.unflatten(-1, (self.hc_count, self.hidden_size))
+        return hidden_states, streams[:, 0] * 10.0, None
+
+    def combine_and_mix(self, hidden_states, block_output, injection):
+        return hidden_states, block_output, None
+
+
+class _StubAttention(torch.nn.Module):
+    def forward(self, hidden_states, positions):
+        return hidden_states
+
+
+@pytest.mark.parametrize("aux_hidden_state", ["hc_mean", "block_input"])
+def test_nvidia_qwen4_exp_captures_selected_aux_hidden_state(
+    tmp_path, aux_hidden_state
+):
+    """Each value selects its tensor: the HC stream mean or the block input."""
+    _write_tiny_qwen4_exp_config(tmp_path)
+    vllm_config = _make_vllm_config(str(tmp_path))
+
+    with set_current_vllm_config(vllm_config):
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            distributed_init_method=f"file://{tmp_path / 'dist'}",
+            backend="gloo",
+        )
+        try:
+            initialize_model_parallel(backend="gloo")
+            with torch.device("meta"):
+                model = Qwen4ExpForCausalLM(vllm_config=vllm_config)
+            set_aux_hidden_state(model, aux_hidden_state)
+            model.set_aux_hidden_state_layers((2,))
+            decoder = model.model
+            assert decoder.aux_hidden_state == aux_hidden_state
+            layer = decoder.layers[2]
+            assert layer.capture_aux_hidden_state
+            assert layer.aux_hidden_state == aux_hidden_state
+
+            # Replace the kernels with CPU stubs; only the capture is checked.
+            layer.attn_hyper_connection = _StubHyperConnection(2, 128)
+            layer.mlp_hyper_connection = _StubHyperConnection(2, 128)
+            layer.self_attn = _StubAttention()
+            layer.mlp = torch.nn.Identity()
+
+            streams = torch.randn(3, 2, 128)
+            outputs = layer(
+                hidden_states=streams.flatten(-2),
+                prev_block_output=None,
+                prev_injection=None,
+                positions=torch.arange(3),
+                input_ids=None,
+                query_start_loc=None,
+                ngram_context=None,
+            )
+            assert len(outputs) == 4
+            expected = (
+                streams.mean(dim=1)
+                if aux_hidden_state == "hc_mean"
+                else streams[:, 0] * 10.0
+            )
+            torch.testing.assert_close(outputs[3], expected)
+        finally:
+            cleanup_dist_env_and_memory()
+
+
+def test_set_aux_hidden_state_rejects_unsupported_value(tmp_path, monkeypatch):
+    """A decoder without block_input support refuses it at load time."""
+    _write_tiny_qwen4_exp_config(tmp_path)
+    vllm_config = _make_vllm_config(str(tmp_path))
+    with set_current_vllm_config(vllm_config):
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            distributed_init_method=f"file://{tmp_path / 'dist'}",
+            backend="gloo",
+        )
+        try:
+            initialize_model_parallel(backend="gloo")
+            with torch.device("meta"):
+                model = Qwen4ExpForCausalLM(vllm_config=vllm_config)
+            with pytest.raises(ValueError, match="cannot capture"):
+                set_aux_hidden_state(model, "hc_contracted")
+            monkeypatch.setattr(
+                type(model.model), "supported_aux_hidden_states", frozenset({"hc_mean"})
+            )
+            with pytest.raises(ValueError, match="cannot capture"):
+                set_aux_hidden_state(model, "block_input")
+        finally:
+            cleanup_dist_env_and_memory()

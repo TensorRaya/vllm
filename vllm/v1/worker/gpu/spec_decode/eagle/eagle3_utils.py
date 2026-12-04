@@ -25,6 +25,7 @@ def set_eagle3_aux_hidden_state_layers(
         raise RuntimeError("Expected model instance for EAGLE3 configuration")
     eagle3_model = cast(SupportsEagle3, model)
 
+    set_aux_hidden_state(model, spec_config.aux_hidden_state)
     aux_layers = get_eagle3_aux_layers_from_config(spec_config)
     if aux_layers:
         logger.info("Using Eagle3 auxiliary layers from config: %s", aux_layers)
@@ -37,6 +38,25 @@ def set_eagle3_aux_hidden_state_layers(
     if use_pp:
         assert spec_config.method is not None
         verify_supports_aux_hidden_states_over_pp(model, spec_config.method)
+
+
+def set_aux_hidden_state(model: nn.Module, aux_hidden_state: str) -> None:
+    """Select which target state the decoder captures for the drafter."""
+    decoder = get_eagle_decoder(model)
+    if decoder is None:
+        if aux_hidden_state != "hc_mean":
+            raise ValueError(
+                f"{type(model).__name__} cannot capture "
+                f"aux_hidden_state={aux_hidden_state!r}"
+            )
+        return
+    if aux_hidden_state not in decoder.supported_aux_hidden_states:
+        raise ValueError(
+            f"{type(model).__name__} cannot capture "
+            f"aux_hidden_state={aux_hidden_state!r}; supported: "
+            f"{sorted(decoder.supported_aux_hidden_states)}"
+        )
+    decoder.aux_hidden_state = aux_hidden_state
 
 
 def verify_supports_aux_hidden_states_over_pp(model: nn.Module, method: str) -> None:

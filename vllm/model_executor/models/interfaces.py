@@ -1628,6 +1628,9 @@ class EagleModelMixin:
     end_layer: int
     aux_hidden_state_layers: tuple[int, ...] = ()
     supports_aux_hidden_states_over_pp: ClassVar[bool] = False
+    # Values of the draft config's `aux_hidden_state` this decoder can capture.
+    supported_aux_hidden_states: ClassVar[frozenset[str]] = frozenset({"hc_mean"})
+    aux_hidden_state: str = "hc_mean"
     AUX_HIDDEN_STATE_KEY: ClassVar[str] = "aux_hidden_states_"
     _aux_slot_base_cached: int = 0
     # The previous PP stage takes the aux hidden state at its last layer,

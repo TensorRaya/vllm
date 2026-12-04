@@ -203,8 +203,11 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
         target = spec.target_model_config
         # Callable target hf_overrides also apply to the draft; rope-relevant
         # dict keys (YaRN / RoPE) do too. Other dict patches stay target-only.
+        # The speculative config's own hf_overrides apply to the draft last.
         draft_hf_overrides = SpeculativeConfig.compose_draft_hf_overrides(
-            target.hf_overrides, cls.transformers_backend_hf_overrides(spec)
+            target.hf_overrides,
+            cls.transformers_backend_hf_overrides(spec),
+            spec.hf_overrides,
         )
         spec.draft_model_config = ModelConfig(
             model=spec.model,

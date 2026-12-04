@@ -73,6 +73,11 @@ supported on NVIDIA GPUs. Other targets are rejected at startup with
     states requested by a drafter and forward them across pipeline stages,
     including a state captured at a stage boundary. Auxiliary layer L is the
     completed output of decoder layer L - 1, averaged over the HC streams.
+    A drafter trained on the HC-contracted input of layer L instead (after
+    PLE and the HC mix) sets `"aux_hidden_state": "block_input"` at the top
+    level of its config, or through the draft `hf_overrides`, for example
+    `--speculative-config '{"method": "dflash", "model": "<draft>",
+    "hf_overrides": {"aux_hidden_state": "block_input"}}'`.
     When needed, the last pipeline stage also retains the target input
     embedding for the drafter.
     The Qwen4Exp configuration admits DFlash and DSpark alongside native

@@ -120,6 +120,12 @@ SpeculativeMethod = Literal[
 ]
 RejectionSampleMethod = Literal["standard", "synthetic", "block", "fly"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
+# Which target state an aux-hidden-state drafter (EAGLE3, DFlash, DSpark)
+# reads, set as `aux_hidden_state` at the top level of the draft config.
+# `hc_mean`: the target's default capture; on hyper-connection targets the
+# previous layer's output averaged over the HC streams. `block_input`: the
+# HC-contracted input of the layer, after PLE and the HC mix.
+AuxHiddenState = Literal["hc_mean", "block_input"]
 
 _QWEN3_OMNI_TARGET_ARCHITECTURES = frozenset(
     {
@@ -748,6 +754,11 @@ class SpeculativeConfig:
     """Options for a custom speculator, interpreted by its `SpeculatorConfig`,
     which must list `"speculator_options"` in its `supported_options`."""
 
+    hf_overrides: dict[str, Any] | None = None
+    """Overrides for the draft model's HF config, applied after the overrides
+    forwarded from the target. For example `{"aux_hidden_state":
+    "block_input"}` for a draft checkpoint whose config does not set it."""
+
     fly_window_size: int | None = Field(default=None, ge=1)
     """Number of subsequent native acceptance decisions checked by FLy.
     If unset, defaults to `min(6, num_speculative_tokens - 1)`."""
@@ -820,6 +831,8 @@ class SpeculativeConfig:
             )
             if layer_ids is not None and self.uses_aux_hidden_states:
                 factors["aux_hidden_state_layer_ids"] = list(layer_ids)
+            if self.uses_aux_hidden_states:
+                factors["aux_hidden_state"] = self.aux_hidden_state
         return factors
 
     @staticmethod
@@ -1392,9 +1405,21 @@ class SpeculativeConfig:
         )
 
     @staticmethod
+    def _apply_then_draft_dict_override(
+        composed: Callable[[PreTrainedConfig], PreTrainedConfig],
+        draft_hf_overrides: dict[str, Any],
+        hf_config: PreTrainedConfig,
+    ) -> PreTrainedConfig:
+        """Apply the overrides derived from the target, then the draft's own."""
+        hf_config = composed(hf_config)
+        ModelConfig._apply_dict_overrides(hf_config, draft_hf_overrides)
+        return hf_config
+
+    @staticmethod
     def compose_draft_hf_overrides(
         target_hf_overrides: HfOverrides | None,
         transformers_mtp_overrides: dict[str, Any] | None = None,
+        draft_hf_overrides: dict[str, Any] | None = None,
     ) -> Callable[[PreTrainedConfig], PreTrainedConfig]:
         """Build the `hf_overrides` for the draft `ModelConfig`.
 
@@ -1410,12 +1435,23 @@ class SpeculativeConfig:
         rope (#58080). `max_position_embeddings` stays target-only so the
         draft max-model-len clamp keeps holding (#63909).
 
+        `draft_hf_overrides` (`SpeculativeConfig.hf_overrides`) apply to the
+        draft only, after everything above.
+
         The composed override must stay picklable: the draft `ModelConfig`
         is sent to spawned engine-core processes, so a local closure would
         fail with `Can't get local object` during pickling. Bind the
         target via `functools.partial` over a module-referenceable static
         method instead.
         """
+        if draft_hf_overrides:
+            return functools.partial(
+                SpeculativeConfig._apply_then_draft_dict_override,
+                SpeculativeConfig.compose_draft_hf_overrides(
+                    target_hf_overrides, transformers_mtp_overrides
+                ),
+                copy.deepcopy(draft_hf_overrides),
+            )
         if callable(target_hf_overrides):
             return functools.partial(
                 SpeculativeConfig._apply_composed_hf_override,
@@ -1548,6 +1584,22 @@ class SpeculativeConfig:
     def uses_aux_hidden_states(self) -> bool:
         """See `SpeculatorConfig.uses_aux_hidden_states`."""
         return self.speculator_config.uses_aux_hidden_states
+
+    @property
+    def aux_hidden_state(self) -> AuxHiddenState:
+        """The target state the drafter reads, from `aux_hidden_state` at the
+        top level of the draft config. See `AuxHiddenState`."""
+        if self.draft_model_config is None:
+            return "hc_mean"
+        value = getattr(self.draft_model_config.hf_config, "aux_hidden_state", None)
+        if value is None:
+            return "hc_mean"
+        if value not in get_args(AuxHiddenState):
+            raise ValueError(
+                f"Unknown aux_hidden_state {value!r} in the draft config; "
+                f"expected one of {get_args(AuxHiddenState)}."
+            )
+        return value
 
     @property
     def uses_separate_workspace_lane(self) -> bool:
@@ -1787,6 +1839,8 @@ class SpeculativeConfig:
             self.draft_model_config.verify_with_parallel_config(
                 self.draft_parallel_config
             )
+            # Reject an unknown value at startup, not at model load.
+            _ = self.aux_hidden_state
 
         if self.parallel_drafting is not None:
             if self.parallel_drafting and self.method not in ("dflash", "dspark"):
